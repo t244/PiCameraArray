@@ -6,6 +6,75 @@ from pathlib import Path
 from collections import defaultdict
 
 
+# OpenCV >= 4.7 API (the legacy cv2.aruco.interpolateCornersCharuco /
+# calibrateCameraCharuco / estimatePoseCharucoBoard are gone in OpenCV 5).
+def detect_charuco(gray, board):
+    """-> (charuco_corners, charuco_ids, n_markers); corners/ids may be None."""
+    detector = cv2.aruco.CharucoDetector(board)
+    ch_corners, ch_ids, mk_corners, mk_ids = detector.detectBoard(gray)
+    n_markers = 0 if mk_ids is None else len(mk_ids)
+    return ch_corners, ch_ids, n_markers
+
+
+# A corner this far (px) from its reprojection is a false detection, e.g. one
+# caused by corrupted pixels; good corners are within a few tenths of a pixel.
+MAX_CORNER_ERROR_PX = 1.0
+
+
+def corner_errors(obj, img, rvec, tvec, camera_matrix, dist_coeffs):
+    """Distance in px of each detected corner from its reprojection."""
+    proj, _ = cv2.projectPoints(obj, rvec, tvec, camera_matrix, dist_coeffs)
+    return np.linalg.norm(proj.reshape(-1, 2) - img.reshape(-1, 2), axis=1)
+
+
+def charuco_pose(ch_corners, ch_ids, board, camera_matrix, dist_coeffs):
+    """Board pose from ChArUco corners -> (ok, rvec, tvec).
+
+    The worst corner is dropped and the pose refitted until all are within
+    MAX_CORNER_ERROR_PX; fails when fewer than 6 corners are left.
+    """
+    obj, img = board.matchImagePoints(ch_corners, ch_ids)
+    while obj is not None and len(obj) >= 6:
+        ok, rvec, tvec = cv2.solvePnP(obj, img, camera_matrix, dist_coeffs)
+        if not ok:
+            break
+        err = corner_errors(obj, img, rvec, tvec, camera_matrix, dist_coeffs)
+        if err.max() <= MAX_CORNER_ERROR_PX:
+            return True, rvec, tvec
+        keep = np.arange(len(obj)) != err.argmax()
+        obj, img = obj[keep], img[keep]
+    return False, None, None
+
+
+def calibrate_rejecting_outliers(obj_pts, img_pts, image_size, max_rounds=15):
+    """cv2.calibrateCamera, refitted without falsely detected corners.
+
+    Each round drops the corners beyond max(MAX_CORNER_ERROR_PX, 4 x median
+    error), and views left with fewer than 12, until none is dropped. The
+    limit follows the median because the first fits are bent by the outliers.
+    -> calibrateCamera's result + (number of views used, corners dropped)
+    """
+    # The default SVD solver takes minutes for ~100 views, LU seconds.
+    flags = cv2.CALIB_TILTED_MODEL + cv2.CALIB_RATIONAL_MODEL + cv2.CALIB_USE_LU
+    total = sum(len(o) for o in obj_pts)
+    for _ in range(max_rounds):
+        ret, K, dist, rvecs, tvecs = cv2.calibrateCamera(
+            obj_pts, img_pts, image_size, None, None, flags=flags)
+        errs = [corner_errors(o, p, r, t, K, dist)
+                for o, p, r, t in zip(obj_pts, img_pts, rvecs, tvecs)]
+        limit = max(MAX_CORNER_ERROR_PX, 4 * float(np.median(np.concatenate(errs))))
+        if max(e.max() for e in errs) <= limit:
+            break
+        views = [(o[e <= limit], p[e <= limit]) for o, p, e in zip(obj_pts, img_pts, errs)]
+        views = [v for v in views if len(v[0]) >= 12]
+        if len(views) < 3:
+            raise cv2.error("fewer than 3 views left after rejecting outliers")
+        obj_pts, img_pts = [v[0] for v in views], [v[1] for v in views]
+    else:
+        print(f"  WARNING: still rejecting corners after {max_rounds} rounds")
+    return ret, K, dist, rvecs, tvecs, len(obj_pts), total - sum(len(o) for o in obj_pts)
+
+
 def calibrate_single_camera(image_dir, camera_name):
     """
     Calibrate a single camera using ChArUco pattern.
@@ -29,28 +98,22 @@ def calibrate_single_camera(image_dir, camera_name):
     image_size = None
     
     # Detect ChArUco corners in each image
-    detector = cv2.aruco.ArucoDetector(aruco_dict, cv2.aruco.DetectorParameters())
-
     for image_file in image_files:
         gray = cv2.imread(str(image_file), cv2.IMREAD_GRAYSCALE)
         if gray is None:
             continue
         image_size = gray.shape[::-1]
 
-        corners, ids, rejected = detector.detectMarkers(gray)
+        charuco_corners, charuco_ids, n_markers = detect_charuco(gray, board)
 
-        if len(corners) > 0:
-            ret, charuco_corners, charuco_ids = cv2.aruco.interpolateCornersCharuco(
-                corners, ids, gray, board
-            )
-
+        if n_markers > 0:
             if charuco_corners is not None and len(charuco_corners) >= 12:
                 all_corners.append(charuco_corners)
                 all_ids.append(charuco_ids)
-                print(f"  {image_file.name}: {len(corners)} markers, {len(charuco_corners)} charuco corners")
+                print(f"  {image_file.name}: {n_markers} markers, {len(charuco_corners)} charuco corners")
             else:
                 n = len(charuco_corners) if charuco_corners is not None else 0
-                print(f"  {image_file.name}: {len(corners)} markers, {n} charuco corners (skipped, need >= 12)")
+                print(f"  {image_file.name}: {n_markers} markers, {n} charuco corners (skipped, need >= 12)")
 
     # Filter to keep only diverse views by subsampling
     # if len(all_corners) > 30:
@@ -67,10 +130,13 @@ def calibrate_single_camera(image_dir, camera_name):
 
     # Calibrate camera
     try:
-        ret, camera_matrix, dist_coeffs, rvecs, tvecs = cv2.aruco.calibrateCameraCharuco(
-            all_corners, all_ids, board, image_size, None, None,
-            flags=cv2.CALIB_TILTED_MODEL+cv2.CALIB_RATIONAL_MODEL
-        )
+        obj_pts, img_pts = [], []
+        for c, i in zip(all_corners, all_ids):
+            o, p = board.matchImagePoints(c, i)
+            obj_pts.append(o)
+            img_pts.append(p)
+        (ret, camera_matrix, dist_coeffs, rvecs, tvecs,
+         n_views, n_dropped) = calibrate_rejecting_outliers(obj_pts, img_pts, image_size)
     except cv2.error as e:
         print(f"Calibration failed for {camera_name}: {e}")
         return None
@@ -89,7 +155,8 @@ def calibrate_single_camera(image_dir, camera_name):
         'reprojection_error': ret
     }
     
-    print(f"Calibrated {camera_name}: Reprojection error = {ret:.4f}")
+    print(f"Calibrated {camera_name}: Reprojection error = {ret:.4f} "
+          f"({n_views} views, {n_dropped} corners rejected)")
     return calibration_data
 
 
@@ -125,7 +192,6 @@ def calibrate_external_pose(calibration_data_list, image_dir):
     # Same dictionary and board as calibrate_single_camera
     aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_100)
     board = cv2.aruco.CharucoBoard((5, 7), 0.038, 0.0205, aruco_dict)
-    detector = cv2.aruco.ArucoDetector(aruco_dict, cv2.aruco.DetectorParameters())
 
     # Step 1: Detect board pose per-frame per-camera
     # frame_poses[frame_number][camera_prefix] = (R, tvec)
@@ -155,18 +221,12 @@ def calibrate_external_pose(calibration_data_list, image_dir):
             if gray is None:
                 continue
 
-            corners, ids, rejected = detector.detectMarkers(gray)
-            if len(corners) == 0:
-                continue
-
-            ret, charuco_corners, charuco_ids = cv2.aruco.interpolateCornersCharuco(
-                corners, ids, gray, board
-            )
+            charuco_corners, charuco_ids, n_markers = detect_charuco(gray, board)
             if charuco_corners is None or len(charuco_corners) < 6:
                 continue
 
-            ret, rvec, tvec = cv2.aruco.estimatePoseCharucoBoard(
-                charuco_corners, charuco_ids, board, camera_matrix, dist_coeffs, None, None
+            ret, rvec, tvec = charuco_pose(
+                charuco_corners, charuco_ids, board, camera_matrix, dist_coeffs
             )
             if ret:
                 R, _ = cv2.Rodrigues(rvec)
