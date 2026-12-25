@@ -15,7 +15,7 @@
 #
 # So this script is a survey first and an ingest second:
 #
-#   1  find every partition that looks like a Pi SSD (ext4, ~233 GB)
+#   1  find every partition that looks like a Pi SSD (ext4, on USB or ~233 GB)
 #   2  mount each one READ-ONLY on a temporary directory
 #   3  read the camera name and the sessions from the file names
 #   4  compare against what the dataset already holds, and say how many
@@ -147,12 +147,19 @@ if [[ -n "$DEVICES" ]]; then
 else
     # Mounted or not: a disk the user mounted beforehand is exactly the case
     # that needs no privilege at all, so it must not be filtered out here.
+    # Any size counts on USB (1 TB disks are in use as well);
+    # elsewhere only the ~233 GB Pi SSDs, so internal disks stay out.
     mapfile -t PARTS < <(
-        lsblk -rno NAME,FSTYPE,SIZE,LABEL |
-        awk '$2 == "ext4" && $3 ~ /^2[0-9][0-9](\.[0-9]+)?G$/ { print "/dev/" $1 }')
+        lsblk -rno NAME,FSTYPE,SIZE | awk '$2 == "ext4" { print $1, $3 }' |
+        while read -r name size; do
+            if [[ "$size" =~ ^2[0-9][0-9](\.[0-9]+)?G$ ]] ||
+               [[ "$(lsblk -nso TRAN "/dev/$name")" == *usb* ]]; then
+                echo "/dev/$name"
+            fi
+        done)
 fi
 if [[ ${#PARTS[@]} -eq 0 ]]; then
-    log "no unmounted ext4 partition of about 233 GB found."
+    log "no ext4 partition on USB or of about 233 GB found."
     log "attached filesystems:"
     bash "$ENGINE" --list-disks
     exit 1
