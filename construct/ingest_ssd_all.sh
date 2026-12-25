@@ -153,7 +153,7 @@ else
         lsblk -rno NAME,FSTYPE,SIZE | awk '$2 == "ext4" { print $1, $3 }' |
         while read -r name size; do
             if [[ "$size" =~ ^2[0-9][0-9](\.[0-9]+)?G$ ]] ||
-               [[ "$(lsblk -nso TRAN "/dev/$name")" == *usb* ]]; then
+               [[ "$(lsblk -nso TRAN "/dev/$name" 2>/dev/null)" == *usb* ]]; then
                 echo "/dev/$name"
             fi
         done)
